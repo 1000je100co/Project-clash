@@ -5,8 +5,9 @@ export class ClashNetworkClient {
     this.socket = window.io(serverUrl, {
       transports: ['websocket', 'polling'],
       reconnection: true,
-      reconnectionAttempts: 10,
-      reconnectionDelay: 600
+      reconnectionAttempts: 12,
+      reconnectionDelay: 600,
+      reconnectionDelayMax: 3000
     });
     this.onEvent = onEvent;
     this.inputSeq = 0;
@@ -42,6 +43,10 @@ export class ClashNetworkClient {
       if (this.session.roomId && this.session.playerId) {
         this.requestReconnect(this.session.roomId, this.session.playerId);
       }
+    });
+
+    this.socket.on('connect_error', () => {
+      this.onEvent('connect_error', {});
     });
 
     this.socket.on('queue_status', (p) => this.onEvent('queue_status', p));

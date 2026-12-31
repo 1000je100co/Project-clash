@@ -58,7 +58,7 @@ html, body, #app {
   height: 100%;
   width: 100%;
   background: linear-gradient(90deg, #ff4d5a, #ff9248);
-  transition: width 0.1s linear;
+  transition: width 0.08s linear;
 }
 
 .gauge-track {
@@ -73,7 +73,7 @@ html, body, #app {
   height: 100%;
   width: 0%;
   background: linear-gradient(90deg, #29b6f6, #ffd54f);
-  transition: width 0.1s linear;
+  transition: width 0.08s linear;
 }
 
 #matchInfo {
@@ -225,7 +225,6 @@ button {
   height: 225px;
 }
 
-/* 오른쪽 하단 핵심 버튼 배치: 약공격, 강공격, 특수, 점프, 필살기, 방어 */
 .light-btn {
   right: 98px;
   bottom: 10px;

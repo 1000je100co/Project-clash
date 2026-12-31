@@ -8,7 +8,6 @@
 </head>
 <body>
   <div id="app">
-    <!-- 전투 중일 때만 표시되는 체력바 HUD -->
     <header id="hud" class="hidden">
       <div class="bar-wrap">
         <div class="name" id="p0Name">P1</div>
@@ -31,7 +30,6 @@
     <main id="arenaWrap">
       <canvas id="gameCanvas" width="1200" height="600"></canvas>
 
-      <!-- 로비/메뉴 화면 -->
       <div id="lobbyOverlay">
         <h1>PROJECT: CLASH</h1>
         <input id="nicknameInput" type="text" maxlength="16" placeholder="닉네임 입력" />
@@ -43,10 +41,9 @@
           <input id="roomCodeInput" type="text" maxlength="8" placeholder="방 코드" />
           <button id="btnJoinRoom">입장</button>
         </div>
-        <p id="statusText">대기 중...</p>
+        <p id="statusText">서버 연결 중...</p>
       </div>
 
-      <!-- 승리/패배 결과 화면 -->
       <div id="resultOverlay" class="hidden">
         <h2 id="resultTitle">VICTORY</h2>
         <p id="resultSub"></p>
@@ -58,7 +55,6 @@
       </div>
     </main>
 
-    <!-- 모바일 가로 화면 터치 UI (전투 중 표시, 방어 버튼은 우측으로 이동) -->
     <div id="touchControls" class="hidden">
       <div id="dpadZone" class="touch-zone">
         <div id="dpadBase">

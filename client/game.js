@@ -28,16 +28,26 @@ const p0GaugeEl = document.getElementById('p0Gauge');
 const p1GaugeEl = document.getElementById('p1Gauge');
 const p0NameEl = document.getElementById('p0Name');
 const p1NameEl = document.getElementById('p1Name');
+const ultBtn = document.getElementById('btnUlt');
 
-// 부드러운 보간 렌더링용 플레이어 상태
 let targetPlayers = [];
 let renderPlayers = [];
 let mySlot = 0;
 let myPlayerId = '';
 let shakeTimer = 0;
 let animTime = 0;
+let lastFrameTime = performance.now();
 let effects = [];
 let isPlaying = false;
+
+// DOM 불필요 재갱신 방지 캐시
+const hudCache = {
+  p0Name: '', p1Name: '',
+  p0Hp: -1, p1Hp: -1,
+  p0Gauge: -1, p1Gauge: -1,
+  ultReady: null,
+  comboText: ''
+};
 
 const net = new ClashNetworkClient(SERVER_URL, handleNetEvent);
 
@@ -77,10 +87,32 @@ function syncTargetPlayers(serverPlayers) {
   }
 }
 
+function predictLocalAction(action) {
+  const me = renderPlayers.find((p) => p.slot === mySlot);
+  if (!me || me.state === 'KO') return;
+  if (action === 'LIGHT_ATK' || action === 'HEAVY_ATK' || action === 'SPECIAL_ATK') {
+    me.state = action;
+  } else if (action === 'ULTIMATE' && me.gauge >= 100) {
+    me.state = 'ULTIMATE';
+  } else if (action === 'GUARD_ON' && me.y === 0) {
+    me.state = 'GUARD';
+  } else if (action === 'GUARD_OFF' && me.state === 'GUARD') {
+    me.state = 'IDLE';
+  }
+}
+
+function sendAction(action) {
+  predictLocalAction(action);
+  net.sendInput(action);
+}
+
 function handleNetEvent(type, payload) {
   switch (type) {
     case 'connected':
       statusText.textContent = '서버 연결 완료';
+      break;
+    case 'connect_error':
+      statusText.textContent = '서버 깨우는 중... 잠시 후 다시 연결됩니다.';
       break;
     case 'queue_status':
       statusText.textContent = '상대 매칭 중...';
@@ -175,24 +207,54 @@ function syncHud() {
   const p1 = targetPlayers.find((p) => p.slot === 1);
 
   if (p0) {
-    p0NameEl.textContent = p0.id;
-    p0HpEl.style.width = `${Math.max(0, (p0.hp / p0.maxHp) * 100)}%`;
-    p0GaugeEl.style.width = `${Math.min(100, p0.gauge)}%`;
+    if (hudCache.p0Name !== p0.id) {
+      hudCache.p0Name = p0.id;
+      p0NameEl.textContent = p0.id;
+    }
+    const p0HpPct = Math.max(0, (p0.hp / p0.maxHp) * 100);
+    if (hudCache.p0Hp !== p0HpPct) {
+      hudCache.p0Hp = p0HpPct;
+      p0HpEl.style.width = `${p0HpPct}%`;
+    }
+    const p0GaugePct = Math.min(100, p0.gauge);
+    if (hudCache.p0Gauge !== p0GaugePct) {
+      hudCache.p0Gauge = p0GaugePct;
+      p0GaugeEl.style.width = `${p0GaugePct}%`;
+    }
   }
+
   if (p1) {
-    p1NameEl.textContent = p1.id;
-    p1HpEl.style.width = `${Math.max(0, (p1.hp / p1.maxHp) * 100)}%`;
-    p1GaugeEl.style.width = `${Math.min(100, p1.gauge)}%`;
+    if (hudCache.p1Name !== p1.id) {
+      hudCache.p1Name = p1.id;
+      p1NameEl.textContent = p1.id;
+    }
+    const p1HpPct = Math.max(0, (p1.hp / p1.maxHp) * 100);
+    if (hudCache.p1Hp !== p1HpPct) {
+      hudCache.p1Hp = p1HpPct;
+      p1HpEl.style.width = `${p1HpPct}%`;
+    }
+    const p1GaugePct = Math.min(100, p1.gauge);
+    if (hudCache.p1Gauge !== p1GaugePct) {
+      hudCache.p1Gauge = p1GaugePct;
+      p1GaugeEl.style.width = `${p1GaugePct}%`;
+    }
   }
 
   const me = targetPlayers.find((p) => p.slot === mySlot);
-  const ultBtn = document.getElementById('btnUlt');
   if (me) {
-    ultBtn.classList.toggle('ready', me.gauge >= 100);
+    const ready = me.gauge >= 100;
+    if (hudCache.ultReady !== ready) {
+      hudCache.ultReady = ready;
+      ultBtn.classList.toggle('ready', ready);
+    }
   }
 
   const maxCombo = Math.max(0, ...targetPlayers.map((p) => p.comboCount || 0));
-  comboBadge.textContent = maxCombo >= 2 ? `${maxCombo} HIT COMBO!` : '';
+  const comboText = maxCombo >= 2 ? `${maxCombo} HIT COMBO!` : '';
+  if (hudCache.comboText !== comboText) {
+    hudCache.comboText = comboText;
+    comboBadge.textContent = comboText;
+  }
 }
 
 document.getElementById('btnQuickMatch').addEventListener('click', () => {
@@ -250,22 +312,23 @@ window.addEventListener('keydown', (e) => {
   const pair = keyToAction[e.code];
   if (!pair) return;
   pressedKeys.add(e.code);
-  net.sendInput(pair[0]);
+  sendAction(pair[0]);
 });
 
 window.addEventListener('keyup', (e) => {
   pressedKeys.delete(e.code);
   const pair = keyToAction[e.code];
   if (isPlaying && pair && pair[1]) {
-    net.sendInput(pair[1]);
+    sendAction(pair[1]);
   }
 });
 
-// 모바일 멀티터치 가상 방향 패드
+// 모바일 멀티터치 가상 방향 패드 (중복 전송 방지)
 const dpadBase = document.getElementById('dpadBase');
 const dpadKnob = document.getElementById('dpadKnob');
 let dpadPointerId = null;
-let currentMoveAction = null;
+let currentMoveAction = 'STOP_MOVE';
+let currentVerticalAction = 'STAND';
 
 function updateDpadFromClientPos(clientX, clientY) {
   const rect = dpadBase.getBoundingClientRect();
@@ -286,22 +349,30 @@ function updateDpadFromClientPos(clientX, clientY) {
 
   if (nextMove !== currentMoveAction) {
     currentMoveAction = nextMove;
-    net.sendInput(nextMove);
+    sendAction(nextMove);
   }
 
-  if (dy < -28) net.sendInput('JUMP');
-  else if (dy > 28) net.sendInput('CROUCH');
-  else net.sendInput('STAND');
+  let nextVertical = 'STAND';
+  if (dy < -28) nextVertical = 'JUMP';
+  else if (dy > 28) nextVertical = 'CROUCH';
+
+  if (nextVertical !== currentVerticalAction) {
+    currentVerticalAction = nextVertical;
+    sendAction(nextVertical);
+  }
 }
 
 function resetDpad() {
   dpadPointerId = null;
   dpadKnob.style.transform = 'translate(0px, 0px)';
-  if (currentMoveAction && currentMoveAction !== 'STOP_MOVE') {
-    net.sendInput('STOP_MOVE');
+  if (currentMoveAction !== 'STOP_MOVE') {
+    currentMoveAction = 'STOP_MOVE';
+    sendAction('STOP_MOVE');
   }
-  currentMoveAction = 'STOP_MOVE';
-  net.sendInput('STAND');
+  if (currentVerticalAction !== 'STAND') {
+    currentVerticalAction = 'STAND';
+    sendAction('STAND');
+  }
 }
 
 dpadBase.addEventListener('pointerdown', (e) => {
@@ -334,7 +405,7 @@ document.querySelectorAll('.touch-btn').forEach((btn) => {
     e.preventDefault();
     activeButtonPointers.set(e.pointerId, btn);
     btn.classList.add('active');
-    net.sendInput(action === 'GUARD' ? 'GUARD_ON' : action);
+    sendAction(action === 'GUARD' ? 'GUARD_ON' : action);
   });
 
   const releaseBtn = (e) => {
@@ -343,7 +414,7 @@ document.querySelectorAll('.touch-btn').forEach((btn) => {
     activeButtonPointers.delete(e.pointerId);
     targetBtn.classList.remove('active');
     if (targetBtn.dataset.action === 'GUARD') {
-      net.sendInput('GUARD_OFF');
+      sendAction('GUARD_OFF');
     }
   };
 
@@ -351,7 +422,6 @@ document.querySelectorAll('.touch-btn').forEach((btn) => {
   btn.addEventListener('pointercancel', releaseBtn);
 });
 
-// 캐릭터별 모션 드로잉 (숨쉬기, 기울기, 펀치, 킥, 특수기, 필살기, 피격, KO)
 function drawFighter(p, groundY) {
   const color = p.slot === 0 ? '#4fc3f7' : '#ff7043';
   const accent = p.slot === 0 ? '#e1f5fe' : '#ffe0b2';
@@ -366,7 +436,6 @@ function drawFighter(p, groundY) {
   ctx.save();
   ctx.translate(x, baseBottom);
 
-  // 피격/이동 시 기울기 모션
   if (p.state === 'MOVE') ctx.rotate(f * 0.14);
   else if (p.state === 'HITSTUN') ctx.rotate(-f * 0.22);
   else if (isKO) ctx.rotate(-f * 1.45);
@@ -375,7 +444,6 @@ function drawFighter(p, groundY) {
   const bodyW = 40;
   const bodyTop = -bodyH + breathe;
 
-  // 다리
   ctx.strokeStyle = accent;
   ctx.lineWidth = 10;
   ctx.lineCap = 'round';
@@ -387,24 +455,19 @@ function drawFighter(p, groundY) {
   ctx.lineTo(10 - stride, 0);
   ctx.stroke();
 
-  // 몸통
   ctx.fillStyle = p.state === 'HITSTUN' ? '#ffffff' : color;
   ctx.fillRect(-bodyW / 2, bodyTop, bodyW, bodyH - 16);
 
-  // 머리
   ctx.beginPath();
   ctx.arc(0, bodyTop - 16, 16, 0, Math.PI * 2);
   ctx.fill();
 
-  // 눈(바라보는 방향)
   ctx.fillStyle = '#0d1017';
   ctx.fillRect(f * 6 - 3, bodyTop - 20, 6, 5);
 
-  // 공격/방어 모션
   ctx.strokeStyle = accent;
   ctx.lineWidth = 9;
   if (p.state === 'LIGHT_ATK') {
-    // 빠른 스트레이트 펀치 + 잔상선
     ctx.beginPath();
     ctx.moveTo(f * 10, bodyTop + 18);
     ctx.lineTo(f * 68, bodyTop + 14);
@@ -416,7 +479,6 @@ function drawFighter(p, groundY) {
     ctx.lineTo(f * 84, bodyTop + 14);
     ctx.stroke();
   } else if (p.state === 'HEAVY_ATK') {
-    // 강공격 어퍼컷/하이킥 아크
     ctx.strokeStyle = '#ff9800';
     ctx.lineWidth = 12;
     ctx.beginPath();
@@ -424,14 +486,12 @@ function drawFighter(p, groundY) {
     ctx.lineTo(f * 82, bodyTop - 24);
     ctx.stroke();
   } else if (p.state === 'SPECIAL_ATK') {
-    // 특수기 돌진 슬래시
     ctx.strokeStyle = '#00e5ff';
     ctx.lineWidth = 10;
     ctx.beginPath();
     ctx.arc(f * 26, bodyTop + 16, 58, -0.7, 0.9, f < 0);
     ctx.stroke();
   } else if (p.state === 'ULTIMATE') {
-    // 필살기 오라 & 에너지 빔
     ctx.fillStyle = 'rgba(255, 213, 79, 0.35)';
     ctx.beginPath();
     ctx.arc(0, bodyTop + 20, 64 + Math.sin(animTime * 40) * 8, 0, Math.PI * 2);
@@ -445,7 +505,6 @@ function drawFighter(p, groundY) {
     ctx.arc(f * 22, bodyTop + 20, 44, -1.1, 1.1, f < 0);
     ctx.stroke();
   } else {
-    // 기본 가드 팔
     ctx.beginPath();
     ctx.moveTo(f * 8, bodyTop + 20);
     ctx.lineTo(f * 24, bodyTop + 8);
@@ -455,20 +514,22 @@ function drawFighter(p, groundY) {
   ctx.restore();
 }
 
-function render() {
-  animTime += 1 / 60;
+function render(now) {
+  const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameTime) / 1000));
+  lastFrameTime = now;
+  animTime += dt;
 
-  // 서버 위치로 부드럽게 보간
+  const lerpFactor = 1 - Math.exp(-18 * dt);
   for (const tp of targetPlayers) {
     const rp = renderPlayers.find((p) => p.slot === tp.slot);
     if (!rp) continue;
-    rp.x += (tp.x - rp.x) * 0.32;
-    rp.y += (tp.y - rp.y) * 0.32;
+    rp.x += (tp.x - rp.x) * lerpFactor;
+    rp.y += (tp.y - rp.y) * lerpFactor;
   }
 
   ctx.save();
   if (shakeTimer > 0) {
-    shakeTimer = Math.max(0, shakeTimer - 1 / 60);
+    shakeTimer = Math.max(0, shakeTimer - dt);
     ctx.translate((Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14);
   }
 
@@ -493,8 +554,8 @@ function render() {
     ctx.globalAlpha = fx.alpha;
     ctx.lineWidth = 6;
     ctx.stroke();
-    fx.alpha *= 0.84;
-    fx.radius += 6;
+    fx.alpha *= Math.pow(0.0001, dt);
+    fx.radius += 360 * dt;
   }
   ctx.globalAlpha = 1;
 
@@ -502,4 +563,4 @@ function render() {
   requestAnimationFrame(render);
 }
 
-render();
+requestAnimationFrame(render);
