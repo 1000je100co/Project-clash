@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>PROJECT: CLASH</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- 전투 중일 때만 표시되는 체력바 HUD -->
+    <header id="hud" class="hidden">
+      <div class="bar-wrap">
+        <div class="name" id="p0Name">P1</div>
+        <div class="hp-track"><div id="p0Hp" class="hp-fill"></div></div>
+        <div class="gauge-track"><div id="p0Gauge" class="gauge-fill"></div></div>
+      </div>
+
+      <div id="matchInfo">
+        <div id="roomBadge">READY</div>
+        <div id="comboBadge"></div>
+      </div>
+
+      <div class="bar-wrap right">
+        <div class="name" id="p1Name">P2</div>
+        <div class="hp-track"><div id="p1Hp" class="hp-fill"></div></div>
+        <div class="gauge-track"><div id="p1Gauge" class="gauge-fill"></div></div>
+      </div>
+    </header>
+
+    <main id="arenaWrap">
+      <canvas id="gameCanvas" width="1200" height="600"></canvas>
+
+      <!-- 로비/메뉴 화면 -->
+      <div id="lobbyOverlay">
+        <h1>PROJECT: CLASH</h1>
+        <input id="nicknameInput" type="text" maxlength="16" placeholder="닉네임 입력" />
+        <div class="lobby-actions">
+          <button id="btnQuickMatch">빠른 매칭</button>
+          <button id="btnCreateRoom">방 만들기</button>
+        </div>
+        <div class="join-row">
+          <input id="roomCodeInput" type="text" maxlength="8" placeholder="방 코드" />
+          <button id="btnJoinRoom">입장</button>
+        </div>
+        <p id="statusText">대기 중...</p>
+      </div>
+
+      <!-- 승리/패배 결과 화면 -->
+      <div id="resultOverlay" class="hidden">
+        <h2 id="resultTitle">VICTORY</h2>
+        <p id="resultSub"></p>
+        <div id="resultStats"></div>
+        <div class="lobby-actions">
+          <button id="btnRematch">다시 매칭</button>
+          <button id="btnBackToLobby">메뉴로</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- 모바일 가로 화면 터치 UI (전투 중 표시, 방어 버튼은 우측으로 이동) -->
+    <div id="touchControls" class="hidden">
+      <div id="dpadZone" class="touch-zone">
+        <div id="dpadBase">
+          <div id="dpadKnob"></div>
+        </div>
+      </div>
+
+      <div id="actionZone" class="touch-zone">
+        <button id="btnJump" class="touch-btn sub-btn" data-action="JUMP">점프</button>
+        <button id="btnUlt" class="touch-btn ult-btn" data-action="ULTIMATE">필살기</button>
+        <button id="btnSpecial" class="touch-btn sub-btn" data-action="SPECIAL_ATK">특수</button>
+        <button id="btnHeavy" class="touch-btn heavy-btn" data-action="HEAVY_ATK">강공격</button>
+        <button id="btnLight" class="touch-btn light-btn" data-action="LIGHT_ATK">약공격</button>
+        <button id="btnGuard" class="touch-btn guard-btn" data-action="GUARD">방어</button>
+      </div>
+    </div>
+
+    <div id="rotateNotice">가로 화면으로 회전해 주세요</div>
+  </div>
+
+  <script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
+  <script type="module" src="./game.js"></script>
+</body>
+</html>
