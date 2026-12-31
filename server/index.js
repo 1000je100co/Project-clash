@@ -10,16 +10,18 @@ const io = new Server(server, {
   cors: {
     origin: '*',
     methods: ['GET', 'POST']
-  }
+  },
+  pingInterval: 12000,
+  pingTimeout: 10000
 });
 
 app.use(express.static(path.join(__dirname, '../client')));
 
-const TICK_RATE = 60;
+const TICK_RATE = 30;
 const TICK_MS = 1000 / TICK_RATE;
-const SYNC_EVERY_TICKS = 3; // 60Hz 시뮬레이션, 20Hz 네트워크 전송
+const SYNC_EVERY_TICKS = 3; // 30Hz 시뮬레이션, 10Hz 스냅샷 전송으로 서버/모바일 부하 최소화
 const RECONNECT_GRACE_MS = 25000;
-const ROOM_CLEANUP_MS = 60000;
+const ROOM_CLEANUP_MS = 20000;
 const ARENA_WIDTH = 1200;
 
 const VALID_ACTIONS = new Set([
@@ -90,7 +92,7 @@ function scheduleRoomCleanup(room) {
 function isActionValid(player, action, now) {
   if (!VALID_ACTIONS.has(action)) return false;
   if (player.state === 'KO') return false;
-  if (now - player.lastInputAt < 25) return false;
+  if (now - player.lastInputAt < 20) return false;
   player.lastInputAt = now;
 
   if ((player.state === 'HITSTUN' || player.state === 'KNOCKDOWN') && action !== 'GUARD_ON') {
@@ -152,9 +154,8 @@ function applyAction(room, attacker, defender, action) {
       const isHeavy = action === 'HEAVY_ATK';
       const isSpecial = action === 'SPECIAL_ATK';
 
-      // 캔슬 연계 규칙: 약공격 중 강공격/특수기/필살기 즉시 캔슬 허용
       const canCancelFromLight =
-        attacker.state === 'LIGHT_ATK' && (isHeavy || isSpecial || isUlt);
+        attacker.state === 'LIGHT_ATK' && action !== 'LIGHT_ATK';
       const canCancelFromHeavyOrSp =
         (attacker.state === 'HEAVY_ATK' || attacker.state === 'SPECIAL_ATK') && isUlt;
 
@@ -169,7 +170,7 @@ function applyAction(room, attacker, defender, action) {
       if (isUlt) attacker.gauge = 0;
 
       attacker.state = action;
-      attacker.stateTimer = isUlt ? 0.5 : isHeavy ? 0.28 : isSpecial ? 0.26 : 0.16;
+      attacker.stateTimer = isUlt ? 0.45 : isHeavy ? 0.25 : isSpecial ? 0.24 : 0.14;
 
       if (isSpecial) attacker.vx = attacker.facing * 520;
       if (isUlt) attacker.vx = attacker.facing * 720;
@@ -177,8 +178,6 @@ function applyAction(room, attacker, defender, action) {
       const reach = isUlt ? 360 : isHeavy ? 195 : isSpecial ? 240 : 155;
       const dist = Math.abs(attacker.x - defender.x);
       const inFront = (defender.x - attacker.x) * attacker.facing >= -35;
-
-      events.push({ type: 'ATTACK_SWING', playerId: attacker.id, action });
 
       if (dist <= reach && inFront) {
         const baseDmg = isUlt ? 260 : isHeavy ? 115 : isSpecial ? 95 : 55;
@@ -212,13 +211,13 @@ function applyAction(room, attacker, defender, action) {
             defender.vy = isUlt ? 640 : 460;
             defender.y = Math.max(defender.y, 1);
             defender.state = isUlt || defender.airHits >= 4 ? 'KNOCKDOWN' : 'HITSTUN';
-            defender.stateTimer = isUlt ? 0.55 : 0.3;
-            defender.hitstopTimer = isUlt ? 0.1 : 0.05;
+            defender.stateTimer = isUlt ? 0.5 : 0.28;
+            defender.hitstopTimer = isUlt ? 0.08 : 0.04;
           } else {
             defender.vx = attacker.facing * 220;
             defender.state = 'HITSTUN';
-            defender.stateTimer = 0.18;
-            defender.hitstopTimer = 0.025;
+            defender.stateTimer = 0.16;
+            defender.hitstopTimer = 0.02;
           }
 
           events.push({
@@ -239,6 +238,7 @@ function applyAction(room, attacker, defender, action) {
 }
 
 setInterval(() => {
+  if (rooms.size === 0) return;
   const dt = 1 / TICK_RATE;
 
   for (const room of rooms.values()) {
@@ -284,7 +284,6 @@ setInterval(() => {
     }
 
     const [p0, p1] = room.players;
-    // 지면 IDLE/MOVE 상태에서만 상대 방향으로 자동 정렬
     if (p0.y === 0 && (p0.state === 'IDLE' || p0.state === 'MOVE')) {
       p0.facing = p1.x >= p0.x ? 1 : -1;
     }
@@ -312,21 +311,16 @@ setInterval(() => {
     }
 
     if (room.tick % SYNC_EVERY_TICKS === 0 || room.status === 'FINISHED') {
-      io.to(room.roomId).emit('state_sync', {
-        tick: room.tick,
-        status: room.status,
+      io.to(room.roomId).volatile.emit('state_sync', {
         players: room.players.map((p) => ({
-          id: p.id,
           slot: p.slot,
-          connected: p.connected,
           x: Math.round(p.x),
           y: Math.round(p.y),
           facing: p.facing,
           hp: p.hp,
-          maxHp: p.maxHp,
           gauge: p.gauge,
           state: p.state,
-          comboCount: p.comboCount
+          combo: p.comboCount
         }))
       });
     }
@@ -426,7 +420,7 @@ io.on('connection', (socket) => {
 
     const events = applyAction(room, attacker, defender, action);
     if (events.length > 0) {
-      io.to(room.roomId).emit('combat_events', { tick: room.tick, events });
+      io.to(room.roomId).emit('combat_events', { events });
     }
   });
 
@@ -519,5 +513,5 @@ io.on('connection', (socket) => {
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log(`PROJECT: CLASH v3 server listening on port ${PORT}`);
+  console.log(`PROJECT: CLASH v5 server listening on port ${PORT}`);
 });
