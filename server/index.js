@@ -17,8 +17,9 @@ app.use(express.static(path.join(__dirname, '../client')));
 
 const TICK_RATE = 60;
 const TICK_MS = 1000 / TICK_RATE;
-const SYNC_EVERY_TICKS = 3; // 60Hz 시뮬레이션, 20Hz 네트워크 전송으로 렉 대폭 감소
+const SYNC_EVERY_TICKS = 3; // 60Hz 시뮬레이션, 20Hz 네트워크 전송
 const RECONNECT_GRACE_MS = 25000;
+const ROOM_CLEANUP_MS = 60000;
 const ARENA_WIDTH = 1200;
 
 const VALID_ACTIONS = new Set([
@@ -52,10 +53,11 @@ function createPlayer(id, socketId, slot) {
     maxHp: 1000,
     gauge: 0,
     maxGauge: 100,
-    state: 'IDLE', // IDLE, MOVE, CROUCH, JUMP, GUARD, LIGHT_ATK, HEAVY_ATK, SPECIAL_ATK, ULTIMATE, HITSTUN, KNOCKDOWN, KO
+    state: 'IDLE',
     stateTimer: 0,
     hitstopTimer: 0,
     comboCount: 0,
+    airHits: 0,
     lastInputAt: 0,
     stats: { wins: 0, losses: 0 }
   };
@@ -68,10 +70,21 @@ function createRoom(roomId, isPrivate = false) {
     status: 'WAITING',
     tick: 0,
     players: [],
-    disconnectTimer: null
+    disconnectTimer: null,
+    cleanupTimer: null
   };
   rooms.set(roomId, room);
   return room;
+}
+
+function scheduleRoomCleanup(room) {
+  if (room.cleanupTimer) return;
+  room.cleanupTimer = setTimeout(() => {
+    for (const p of room.players) {
+      if (p.socketId) socketToSession.delete(p.socketId);
+    }
+    rooms.delete(room.roomId);
+  }, ROOM_CLEANUP_MS);
 }
 
 function isActionValid(player, action, now) {
@@ -139,13 +152,25 @@ function applyAction(room, attacker, defender, action) {
       const isHeavy = action === 'HEAVY_ATK';
       const isSpecial = action === 'SPECIAL_ATK';
 
+      // 캔슬 연계 규칙: 약공격 중 강공격/특수기/필살기 즉시 캔슬 허용
+      const canCancelFromLight =
+        attacker.state === 'LIGHT_ATK' && (isHeavy || isSpecial || isUlt);
+      const canCancelFromHeavyOrSp =
+        (attacker.state === 'HEAVY_ATK' || attacker.state === 'SPECIAL_ATK') && isUlt;
+
+      if (
+        (attacker.state.includes('ATK') || attacker.state === 'ULTIMATE') &&
+        !canCancelFromLight &&
+        !canCancelFromHeavyOrSp
+      ) {
+        return events;
+      }
+
       if (isUlt) attacker.gauge = 0;
 
-      // 모션 구분을 위해 액션 이름을 그대로 상태로 사용
       attacker.state = action;
       attacker.stateTimer = isUlt ? 0.5 : isHeavy ? 0.28 : isSpecial ? 0.26 : 0.16;
 
-      // 특수기/필살기 전진 돌진감
       if (isSpecial) attacker.vx = attacker.facing * 520;
       if (isUlt) attacker.vx = attacker.facing * 720;
 
@@ -178,11 +203,15 @@ function applyAction(room, attacker, defender, action) {
           attacker.gauge = Math.min(100, attacker.gauge + (isUlt ? 0 : 16));
           defender.gauge = Math.min(100, defender.gauge + 10);
 
-          if (isHeavy || isUlt) {
+          if (defender.y > 0) {
+            defender.airHits += 1;
+          }
+
+          if (isHeavy || isUlt || defender.airHits >= 4) {
             defender.vx = attacker.facing * (isUlt ? 760 : 520);
             defender.vy = isUlt ? 640 : 460;
             defender.y = Math.max(defender.y, 1);
-            defender.state = isUlt ? 'KNOCKDOWN' : 'HITSTUN';
+            defender.state = isUlt || defender.airHits >= 4 ? 'KNOCKDOWN' : 'HITSTUN';
             defender.stateTimer = isUlt ? 0.55 : 0.3;
             defender.hitstopTimer = isUlt ? 0.1 : 0.05;
           } else {
@@ -226,7 +255,10 @@ setInterval(() => {
         p.stateTimer = Math.max(0, p.stateTimer - dt);
         if (p.stateTimer === 0 && p.state !== 'KO') {
           p.state = p.y > 0 ? 'JUMP' : 'IDLE';
-          if (p.state === 'IDLE') p.comboCount = 0;
+          if (p.state === 'IDLE') {
+            p.comboCount = 0;
+            p.airHits = 0;
+          }
         }
       }
 
@@ -240,7 +272,8 @@ setInterval(() => {
         if (p.y <= 0) {
           p.y = 0;
           p.vy = 0;
-          if (p.state === 'JUMP') p.state = 'IDLE';
+          p.airHits = 0;
+          if (p.state === 'JUMP' || p.state === 'KNOCKDOWN') p.state = 'IDLE';
         }
       }
 
@@ -251,8 +284,13 @@ setInterval(() => {
     }
 
     const [p0, p1] = room.players;
-    if (p0.state === 'IDLE' || p0.state === 'MOVE') p0.facing = p1.x >= p0.x ? 1 : -1;
-    if (p1.state === 'IDLE' || p1.state === 'MOVE') p1.facing = p0.x >= p1.x ? 1 : -1;
+    // 지면 IDLE/MOVE 상태에서만 상대 방향으로 자동 정렬
+    if (p0.y === 0 && (p0.state === 'IDLE' || p0.state === 'MOVE')) {
+      p0.facing = p1.x >= p0.x ? 1 : -1;
+    }
+    if (p1.y === 0 && (p1.state === 'IDLE' || p1.state === 'MOVE')) {
+      p1.facing = p0.x >= p1.x ? 1 : -1;
+    }
 
     if (p0.hp <= 0 || p1.hp <= 0) {
       room.status = 'FINISHED';
@@ -270,9 +308,9 @@ setInterval(() => {
           [p1.id]: p1.stats
         }
       });
+      scheduleRoomCleanup(room);
     }
 
-    // 20Hz로만 상태 동기화하여 Render/모바일 렉 감소
     if (room.tick % SYNC_EVERY_TICKS === 0 || room.status === 'FINISHED') {
       io.to(room.roomId).emit('state_sync', {
         tick: room.tick,
@@ -283,8 +321,6 @@ setInterval(() => {
           connected: p.connected,
           x: Math.round(p.x),
           y: Math.round(p.y),
-          vx: Math.round(p.vx),
-          vy: Math.round(p.vy),
           facing: p.facing,
           hp: p.hp,
           maxHp: p.maxHp,
@@ -474,6 +510,7 @@ io.on('connection', (socket) => {
             winnerId: winner ? winner.id : null,
             loserId: stillDisconnected.id
           });
+          scheduleRoomCleanup(room);
         }
       }, RECONNECT_GRACE_MS);
     }
@@ -482,5 +519,5 @@ io.on('connection', (socket) => {
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log(`PROJECT: CLASH server listening on port ${PORT}`);
+  console.log(`PROJECT: CLASH v3 server listening on port ${PORT}`);
 });
