@@ -5,8 +5,25 @@ const SERVER_URL =
     ? 'http://localhost:3000'
     : window.location.origin;
 
+const ARENA_WIDTH = 1200;
+const ARENA_HEIGHT = 600;
+const GROUND_Y = 500;
+const STEP_DT = 1 / 30;
+
 const canvas = document.getElementById('gameCanvas');
-const ctx = canvas.getContext('2d');
+const ctx = canvas.getContext('2d', { alpha: false });
+
+// 정적 배경/지면 오프스크린 캐시 (매 프레임 배경 그리기 연산 제거)
+const bgCanvas = document.createElement('canvas');
+bgCanvas.width = ARENA_WIDTH;
+bgCanvas.height = ARENA_HEIGHT;
+const bgCtx = bgCanvas.getContext('2d', { alpha: false });
+bgCtx.fillStyle = '#141926';
+bgCtx.fillRect(0, 0, ARENA_WIDTH, ARENA_HEIGHT);
+bgCtx.fillStyle = '#252e42';
+bgCtx.fillRect(0, GROUND_Y, ARENA_WIDTH, ARENA_HEIGHT - GROUND_Y);
+bgCtx.fillStyle = '#4f658d';
+bgCtx.fillRect(0, GROUND_Y, ARENA_WIDTH, 4);
 
 const hud = document.getElementById('hud');
 const touchControls = document.getElementById('touchControls');
@@ -30,17 +47,16 @@ const p0NameEl = document.getElementById('p0Name');
 const p1NameEl = document.getElementById('p1Name');
 const ultBtn = document.getElementById('btnUlt');
 
-let targetPlayers = [];
-let renderPlayers = [];
+let players = [];
 let mySlot = 0;
 let myPlayerId = '';
 let shakeTimer = 0;
 let animTime = 0;
+let simAccumulator = 0;
 let lastFrameTime = performance.now();
 let effects = [];
 let isPlaying = false;
 
-// DOM 불필요 재갱신 방지 캐시
 const hudCache = {
   p0Name: '', p1Name: '',
   p0Hp: -1, p1Hp: -1,
@@ -66,43 +82,150 @@ function setBattleUI(active) {
   touchControls.classList.toggle('hidden', !active);
 }
 
-function syncTargetPlayers(serverPlayers) {
-  targetPlayers = serverPlayers || [];
-  if (renderPlayers.length !== targetPlayers.length) {
-    renderPlayers = targetPlayers.map((p) => ({ ...p }));
-  } else {
-    for (let i = 0; i < targetPlayers.length; i++) {
-      const tp = targetPlayers[i];
-      const rp = renderPlayers.find((p) => p.slot === tp.slot);
-      if (rp) {
-        rp.hp = tp.hp;
-        rp.maxHp = tp.maxHp;
-        rp.gauge = tp.gauge;
-        rp.facing = tp.facing;
-        rp.state = tp.state;
-        rp.comboCount = tp.comboCount;
-        rp.id = tp.id;
+function initPlayers(serverPlayers) {
+  players = (serverPlayers || []).map((p) => ({
+    id: p.id || `P${p.slot + 1}`,
+    slot: p.slot,
+    x: p.x ?? (p.slot === 0 ? 320 : ARENA_WIDTH - 320),
+    y: p.y ?? 0,
+    vx: 0,
+    vy: 0,
+    targetX: p.x ?? (p.slot === 0 ? 320 : ARENA_WIDTH - 320),
+    targetY: p.y ?? 0,
+    facing: p.facing ?? (p.slot === 0 ? 1 : -1),
+    hp: p.hp ?? 1000,
+    maxHp: p.maxHp ?? 1000,
+    gauge: p.gauge ?? 0,
+    state: p.state || 'IDLE',
+    localStateTimer: 0,
+    comboCount: p.comboCount || 0
+  }));
+}
+
+function applyServerSync(serverPlayers) {
+  for (const sp of serverPlayers || []) {
+    let p = players.find((item) => item.slot === sp.slot);
+    if (!p) {
+      p = {
+        id: `P${sp.slot + 1}`,
+        slot: sp.slot,
+        x: sp.x,
+        y: sp.y,
+        vx: 0,
+        vy: 0,
+        targetX: sp.x,
+        targetY: sp.y,
+        facing: sp.facing,
+        hp: sp.hp,
+        maxHp: 1000,
+        gauge: sp.gauge,
+        state: sp.state,
+        localStateTimer: 0,
+        comboCount: sp.combo || 0
+      };
+      players.push(p);
+    }
+
+    p.hp = sp.hp;
+    p.gauge = sp.gauge;
+    p.comboCount = sp.combo || 0;
+
+    if (sp.slot === mySlot) {
+      const driftX = sp.x - p.x;
+      if (Math.abs(driftX) > 65) {
+        p.x += driftX * 0.25;
       }
+      if (Math.abs(sp.y - p.y) > 55) {
+        p.y += (sp.y - p.y) * 0.25;
+      }
+      if (sp.state === 'HITSTUN' || sp.state === 'KNOCKDOWN' || sp.state === 'KO') {
+        p.state = sp.state;
+        p.facing = sp.facing;
+      }
+    } else {
+      p.targetX = sp.x;
+      p.targetY = sp.y;
+      p.facing = sp.facing;
+      p.state = sp.state;
+    }
+  }
+  syncHud();
+}
+
+function applyLocalPrediction(action) {
+  const me = players.find((p) => p.slot === mySlot);
+  if (!me || me.state === 'KO' || me.state === 'HITSTUN' || me.state === 'KNOCKDOWN') return;
+
+  switch (action) {
+    case 'MOVE_LEFT':
+      me.vx = -640;
+      if (me.y === 0 && (me.state === 'IDLE' || me.state === 'MOVE')) me.state = 'MOVE';
+      break;
+    case 'MOVE_RIGHT':
+      me.vx = 640;
+      if (me.y === 0 && (me.state === 'IDLE' || me.state === 'MOVE')) me.state = 'MOVE';
+      break;
+    case 'STOP_MOVE':
+      me.vx = 0;
+      if (me.state === 'MOVE') me.state = 'IDLE';
+      break;
+    case 'CROUCH':
+      if (me.y === 0) {
+        me.vx = 0;
+        me.state = 'CROUCH';
+      }
+      break;
+    case 'STAND':
+      if (me.state === 'CROUCH') me.state = 'IDLE';
+      break;
+    case 'JUMP':
+      if (me.y === 0) {
+        me.vy = 820;
+        me.y = 1;
+        me.state = 'JUMP';
+      }
+      break;
+    case 'GUARD_ON':
+      if (me.y === 0 && !me.state.includes('ATK') && me.state !== 'ULTIMATE') {
+        me.vx = 0;
+        me.state = 'GUARD';
+      }
+      break;
+    case 'GUARD_OFF':
+      if (me.state === 'GUARD') me.state = 'IDLE';
+      break;
+    case 'LIGHT_ATK':
+    case 'HEAVY_ATK':
+    case 'SPECIAL_ATK':
+    case 'ULTIMATE': {
+      const canCancelFromLight =
+        me.state === 'LIGHT_ATK' && action !== 'LIGHT_ATK';
+      const canCancelFromHeavyOrSp =
+        (me.state === 'HEAVY_ATK' || me.state === 'SPECIAL_ATK') && action === 'ULTIMATE';
+
+      if (
+        (me.state.includes('ATK') || me.state === 'ULTIMATE') &&
+        !canCancelFromLight &&
+        !canCancelFromHeavyOrSp
+      ) {
+        return;
+      }
+
+      if (action === 'ULTIMATE' && me.gauge < 100) return;
+
+      me.state = action;
+      me.localStateTimer =
+        action === 'ULTIMATE' ? 0.45 : action === 'HEAVY_ATK' ? 0.25 : action === 'SPECIAL_ATK' ? 0.24 : 0.14;
+      if (action === 'SPECIAL_ATK') me.vx = me.facing * 520;
+      if (action === 'ULTIMATE') me.vx = me.facing * 720;
+      break;
     }
   }
 }
 
-function predictLocalAction(action) {
-  const me = renderPlayers.find((p) => p.slot === mySlot);
-  if (!me || me.state === 'KO') return;
-  if (action === 'LIGHT_ATK' || action === 'HEAVY_ATK' || action === 'SPECIAL_ATK') {
-    me.state = action;
-  } else if (action === 'ULTIMATE' && me.gauge >= 100) {
-    me.state = 'ULTIMATE';
-  } else if (action === 'GUARD_ON' && me.y === 0) {
-    me.state = 'GUARD';
-  } else if (action === 'GUARD_OFF' && me.state === 'GUARD') {
-    me.state = 'IDLE';
-  }
-}
-
 function sendAction(action) {
-  predictLocalAction(action);
+  if (!isPlaying) return;
+  applyLocalPrediction(action);
   net.sendInput(action);
 }
 
@@ -112,7 +235,7 @@ function handleNetEvent(type, payload) {
       statusText.textContent = '서버 연결 완료';
       break;
     case 'connect_error':
-      statusText.textContent = '서버 깨우는 중... 잠시 후 다시 연결됩니다.';
+      statusText.textContent = '서버 깨우는 중... 잠시만 기다려 주세요.';
       break;
     case 'queue_status':
       statusText.textContent = '상대 매칭 중...';
@@ -128,8 +251,8 @@ function handleNetEvent(type, payload) {
       resultOverlay.classList.add('hidden');
       lobbyOverlay.classList.add('hidden');
       setBattleUI(true);
-      syncTargetPlayers(payload.players);
-      const me = (payload.players || []).find((p) => p.id === myPlayerId);
+      initPlayers(payload.players);
+      const me = players.find((p) => p.id === myPlayerId);
       if (me) mySlot = me.slot;
       roomBadge.textContent = payload.roomId;
       statusText.textContent = '전투 시작!';
@@ -139,35 +262,34 @@ function handleNetEvent(type, payload) {
       resultOverlay.classList.add('hidden');
       lobbyOverlay.classList.add('hidden');
       setBattleUI(true);
-      syncTargetPlayers(payload.players);
+      initPlayers(payload.players);
       roomBadge.textContent = `${payload.roomId} (재접속됨)`;
       break;
     case 'state_sync':
-      syncTargetPlayers(payload.players);
-      syncHud();
+      applyServerSync(payload.players);
       break;
     case 'combat_events':
       for (const ev of payload.events || []) {
         if (ev.type === 'HIT') {
-          shakeTimer = 0.12;
-          const target = renderPlayers.find((p) => p.id === ev.defenderId);
-          if (target) {
+          shakeTimer = 0.08;
+          const target = players.find((p) => p.id === ev.defenderId);
+          if (target && effects.length < 8) {
             effects.push({
               x: target.x,
-              y: 455 - target.y,
-              radius: ev.action === 'ULTIMATE' ? 100 : ev.action === 'HEAVY_ATK' ? 68 : 48,
-              alpha: 0.95,
+              y: GROUND_Y - 45 - target.y,
+              radius: ev.action === 'ULTIMATE' ? 85 : ev.action === 'HEAVY_ATK' ? 58 : 38,
+              alpha: 0.9,
               color: ev.action === 'ULTIMATE' ? '#ffd54f' : ev.action === 'HEAVY_ATK' ? '#ff9800' : '#ff5252'
             });
           }
         } else if (ev.type === 'GUARD_HIT') {
-          const target = renderPlayers.find((p) => p.id === ev.defenderId);
-          if (target) {
+          const target = players.find((p) => p.id === ev.defenderId);
+          if (target && effects.length < 8) {
             effects.push({
               x: target.x,
-              y: 455 - target.y,
-              radius: 42,
-              alpha: 0.85,
+              y: GROUND_Y - 45 - target.y,
+              radius: 35,
+              alpha: 0.8,
               color: '#80deea'
             });
           }
@@ -203,20 +325,20 @@ function handleNetEvent(type, payload) {
 }
 
 function syncHud() {
-  const p0 = targetPlayers.find((p) => p.slot === 0);
-  const p1 = targetPlayers.find((p) => p.slot === 1);
+  const p0 = players.find((p) => p.slot === 0);
+  const p1 = players.find((p) => p.slot === 1);
 
   if (p0) {
     if (hudCache.p0Name !== p0.id) {
       hudCache.p0Name = p0.id;
       p0NameEl.textContent = p0.id;
     }
-    const p0HpPct = Math.max(0, (p0.hp / p0.maxHp) * 100);
+    const p0HpPct = Math.max(0, Math.round((p0.hp / p0.maxHp) * 100));
     if (hudCache.p0Hp !== p0HpPct) {
       hudCache.p0Hp = p0HpPct;
       p0HpEl.style.width = `${p0HpPct}%`;
     }
-    const p0GaugePct = Math.min(100, p0.gauge);
+    const p0GaugePct = Math.min(100, Math.round(p0.gauge));
     if (hudCache.p0Gauge !== p0GaugePct) {
       hudCache.p0Gauge = p0GaugePct;
       p0GaugeEl.style.width = `${p0GaugePct}%`;
@@ -228,19 +350,19 @@ function syncHud() {
       hudCache.p1Name = p1.id;
       p1NameEl.textContent = p1.id;
     }
-    const p1HpPct = Math.max(0, (p1.hp / p1.maxHp) * 100);
+    const p1HpPct = Math.max(0, Math.round((p1.hp / p1.maxHp) * 100));
     if (hudCache.p1Hp !== p1HpPct) {
       hudCache.p1Hp = p1HpPct;
       p1HpEl.style.width = `${p1HpPct}%`;
     }
-    const p1GaugePct = Math.min(100, p1.gauge);
+    const p1GaugePct = Math.min(100, Math.round(p1.gauge));
     if (hudCache.p1Gauge !== p1GaugePct) {
       hudCache.p1Gauge = p1GaugePct;
       p1GaugeEl.style.width = `${p1GaugePct}%`;
     }
   }
 
-  const me = targetPlayers.find((p) => p.slot === mySlot);
+  const me = players.find((p) => p.slot === mySlot);
   if (me) {
     const ready = me.gauge >= 100;
     if (hudCache.ultReady !== ready) {
@@ -249,7 +371,7 @@ function syncHud() {
     }
   }
 
-  const maxCombo = Math.max(0, ...targetPlayers.map((p) => p.comboCount || 0));
+  const maxCombo = Math.max(0, ...players.map((p) => p.comboCount || 0));
   const comboText = maxCombo >= 2 ? `${maxCombo} HIT COMBO!` : '';
   if (hudCache.comboText !== comboText) {
     hudCache.comboText = comboText;
@@ -292,7 +414,6 @@ document.getElementById('btnBackToLobby').addEventListener('click', () => {
   statusText.textContent = '대기 중...';
 });
 
-// PC 키보드 입력
 const keyToAction = {
   KeyA: ['MOVE_LEFT', 'STOP_MOVE'],
   KeyD: ['MOVE_RIGHT', 'STOP_MOVE'],
@@ -323,7 +444,7 @@ window.addEventListener('keyup', (e) => {
   }
 });
 
-// 모바일 멀티터치 가상 방향 패드 (중복 전송 방지)
+// 모바일 멀티터치 가상 방향 패드
 const dpadBase = document.getElementById('dpadBase');
 const dpadKnob = document.getElementById('dpadKnob');
 let dpadPointerId = null;
@@ -341,7 +462,7 @@ function updateDpadFromClientPos(clientX, clientY) {
   const clampedX = dist > maxR ? (dx / dist) * maxR : dx;
   const clampedY = dist > maxR ? (dy / dist) * maxR : dy;
 
-  dpadKnob.style.transform = `translate(${clampedX}px, ${clampedY}px)`;
+  dpadKnob.style.transform = `translate3d(${clampedX}px, ${clampedY}px, 0)`;
 
   let nextMove = 'STOP_MOVE';
   if (dx < -18) nextMove = 'MOVE_LEFT';
@@ -364,7 +485,7 @@ function updateDpadFromClientPos(clientX, clientY) {
 
 function resetDpad() {
   dpadPointerId = null;
-  dpadKnob.style.transform = 'translate(0px, 0px)';
+  dpadKnob.style.transform = 'translate3d(0px, 0px, 0)';
   if (currentMoveAction !== 'STOP_MOVE') {
     currentMoveAction = 'STOP_MOVE';
     sendAction('STOP_MOVE');
@@ -394,7 +515,6 @@ dpadBase.addEventListener('pointercancel', (e) => {
   if (e.pointerId === dpadPointerId) resetDpad();
 });
 
-// 모바일 멀티터치 액션 버튼
 const activeButtonPointers = new Map();
 
 document.querySelectorAll('.touch-btn').forEach((btn) => {
@@ -422,19 +542,55 @@ document.querySelectorAll('.touch-btn').forEach((btn) => {
   btn.addEventListener('pointercancel', releaseBtn);
 });
 
-function drawFighter(p, groundY) {
+function stepFixedSimulation(dt) {
+  const me = players.find((p) => p.slot === mySlot);
+  const opp = players.find((p) => p.slot !== mySlot);
+
+  if (me) {
+    if (me.localStateTimer > 0) {
+      me.localStateTimer = Math.max(0, me.localStateTimer - dt);
+      if (me.localStateTimer === 0 && (me.state.includes('ATK') || me.state === 'ULTIMATE')) {
+        me.state = me.y > 0 ? 'JUMP' : 'IDLE';
+      }
+    }
+
+    me.x += me.vx * dt;
+    me.vx *= Math.pow(0.04, dt);
+    me.x = Math.max(60, Math.min(ARENA_WIDTH - 60, me.x));
+
+    if (me.y > 0 || me.vy > 0) {
+      me.y += me.vy * dt;
+      me.vy -= 2400 * dt;
+      if (me.y <= 0) {
+        me.y = 0;
+        me.vy = 0;
+        if (me.state === 'JUMP') me.state = 'IDLE';
+      }
+    }
+
+    if (opp && me.y === 0 && (me.state === 'IDLE' || me.state === 'MOVE')) {
+      me.facing = opp.x >= me.x ? 1 : -1;
+    }
+  }
+
+  if (opp) {
+    opp.x += (opp.targetX - opp.x) * 0.45;
+    opp.y += (opp.targetY - opp.y) * 0.45;
+  }
+}
+
+function drawFighter(p) {
   const color = p.slot === 0 ? '#4fc3f7' : '#ff7043';
   const accent = p.slot === 0 ? '#e1f5fe' : '#ffe0b2';
   const f = p.facing;
-  const x = p.x;
-  const baseBottom = groundY - p.y;
+  const baseBottom = GROUND_Y - p.y;
 
   const isCrouch = p.state === 'CROUCH';
   const isKO = p.state === 'KO' || p.state === 'KNOCKDOWN';
   const breathe = p.state === 'IDLE' ? Math.sin(animTime * 6 + p.slot) * 3 : 0;
 
   ctx.save();
-  ctx.translate(x, baseBottom);
+  ctx.translate(p.x, baseBottom);
 
   if (p.state === 'MOVE') ctx.rotate(f * 0.14);
   else if (p.state === 'HITSTUN') ctx.rotate(-f * 0.22);
@@ -471,10 +627,6 @@ function drawFighter(p, groundY) {
     ctx.beginPath();
     ctx.moveTo(f * 10, bodyTop + 18);
     ctx.lineTo(f * 68, bodyTop + 14);
-    ctx.stroke();
-    ctx.strokeStyle = '#ffd54f';
-    ctx.lineWidth = 4;
-    ctx.beginPath();
     ctx.moveTo(f * 30, bodyTop + 6);
     ctx.lineTo(f * 84, bodyTop + 14);
     ctx.stroke();
@@ -492,11 +644,7 @@ function drawFighter(p, groundY) {
     ctx.arc(f * 26, bodyTop + 16, 58, -0.7, 0.9, f < 0);
     ctx.stroke();
   } else if (p.state === 'ULTIMATE') {
-    ctx.fillStyle = 'rgba(255, 213, 79, 0.35)';
-    ctx.beginPath();
-    ctx.arc(0, bodyTop + 20, 64 + Math.sin(animTime * 40) * 8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = 'rgba(255, 213, 79, 0.85)';
+    ctx.fillStyle = '#ffd54f';
     ctx.fillRect(f > 0 ? 10 : -240, bodyTop - 8, 230, 38);
   } else if (p.state === 'GUARD') {
     ctx.strokeStyle = '#80deea';
@@ -504,60 +652,53 @@ function drawFighter(p, groundY) {
     ctx.beginPath();
     ctx.arc(f * 22, bodyTop + 20, 44, -1.1, 1.1, f < 0);
     ctx.stroke();
-  } else {
-    ctx.beginPath();
-    ctx.moveTo(f * 8, bodyTop + 20);
-    ctx.lineTo(f * 24, bodyTop + 8);
-    ctx.stroke();
   }
 
   ctx.restore();
 }
 
 function render(now) {
-  const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameTime) / 1000));
+  const frameDt = Math.min(0.05, Math.max(0.001, (now - lastFrameTime) / 1000));
   lastFrameTime = now;
-  animTime += dt;
+  animTime += frameDt;
+  simAccumulator += frameDt;
 
-  const lerpFactor = 1 - Math.exp(-18 * dt);
-  for (const tp of targetPlayers) {
-    const rp = renderPlayers.find((p) => p.slot === tp.slot);
-    if (!rp) continue;
-    rp.x += (tp.x - rp.x) * lerpFactor;
-    rp.y += (tp.y - rp.y) * lerpFactor;
+  while (simAccumulator >= STEP_DT) {
+    stepFixedSimulation(STEP_DT);
+    simAccumulator -= STEP_DT;
   }
 
   ctx.save();
   if (shakeTimer > 0) {
-    shakeTimer = Math.max(0, shakeTimer - dt);
-    ctx.translate((Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14);
+    shakeTimer = Math.max(0, shakeTimer - frameDt);
+    ctx.translate((Math.random() - 0.5) * 12, (Math.random() - 0.5) * 12);
   }
 
-  ctx.fillStyle = '#141926';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  // 캐시된 배경/지면 복사
+  ctx.drawImage(bgCanvas, 0, 0);
 
-  const groundY = 500;
-  ctx.fillStyle = '#252e42';
-  ctx.fillRect(0, groundY, canvas.width, canvas.height - groundY);
-  ctx.fillStyle = '#4f658d';
-  ctx.fillRect(0, groundY, canvas.width, 4);
-
-  for (const p of renderPlayers) {
-    drawFighter(p, groundY);
+  for (const p of players) {
+    drawFighter(p);
   }
 
-  effects = effects.filter((fx) => fx.alpha > 0.04);
-  for (const fx of effects) {
-    ctx.beginPath();
-    ctx.arc(fx.x, fx.y, fx.radius, 0, Math.PI * 2);
-    ctx.strokeStyle = fx.color;
-    ctx.globalAlpha = fx.alpha;
-    ctx.lineWidth = 6;
-    ctx.stroke();
-    fx.alpha *= Math.pow(0.0001, dt);
-    fx.radius += 360 * dt;
+  if (effects.length > 0) {
+    const nextEffects = [];
+    for (const fx of effects) {
+      fx.alpha *= Math.pow(0.0001, frameDt);
+      fx.radius += 360 * frameDt;
+      if (fx.alpha > 0.05) {
+        ctx.beginPath();
+        ctx.arc(fx.x, fx.y, fx.radius, 0, Math.PI * 2);
+        ctx.strokeStyle = fx.color;
+        ctx.globalAlpha = fx.alpha;
+        ctx.lineWidth = 6;
+        ctx.stroke();
+        nextEffects.push(fx);
+      }
+    }
+    ctx.globalAlpha = 1;
+    effects = nextEffects;
   }
-  ctx.globalAlpha = 1;
 
   ctx.restore();
   requestAnimationFrame(render);

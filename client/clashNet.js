@@ -6,8 +6,8 @@ export class ClashNetworkClient {
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionAttempts: 12,
-      reconnectionDelay: 600,
-      reconnectionDelayMax: 3000
+      reconnectionDelay: 500,
+      reconnectionDelayMax: 2500
     });
     this.onEvent = onEvent;
     this.inputSeq = 0;
@@ -99,10 +99,9 @@ export class ClashNetworkClient {
 
   sendInput(action) {
     this.inputSeq += 1;
-    this.socket.emit('player_input', {
+    this.socket.volatile.emit('player_input', {
       action,
-      seq: this.inputSeq,
-      clientTime: performance.now()
+      seq: this.inputSeq
     });
   }
 }
